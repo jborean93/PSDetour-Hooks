@@ -183,7 +183,8 @@ New-PSDetourHook -DllName Cryptui.dll -MethodName CryptUIWizDigitalSign {
         $WndParent,
         $WizardTitle,
         $DigitalSignInfo,
-        $SignContext); $lastError = [System.Runtime.InteropServices.Marshal]::GetLastPInvokeError()
+        $SignContext)
+    $lastError = $this.LastError
 
     Write-FunctionResult -Result $res ([ordered]@{
         SignContext = Get-CryptUIDigitalSignContext $SignContext

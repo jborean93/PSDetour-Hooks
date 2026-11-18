@@ -334,10 +334,31 @@ public struct STARTUPINFOEXW
     public nint lpAttributeList;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public struct UNICODE_STRING
+{
+    public short Length;
+    public short MaximumLength;
+    public nint Buffer;
+}
+
 public static class Methods
 {
-    [DllImport("Kernel32.dll")]
+    public const int ObjectNameInformation = 1;
+    public const int STATUS_BUFFER_OVERFLOW = unchecked((int)0x80000005);
+    public const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
+
+    [DllImport("Kernel32.dll", SetLastError = true)]
     public static extern int GetProcessId(
         nint Process
+    );
+
+    [DllImport("Ntdll.dll")]
+    public static extern int NtQueryObject(
+        nint Handle,
+        int ObjectInformationClass,
+        nint ObjectInformation,
+        int ObjectInformationLength,
+        out int ReturnLength
     );
 }

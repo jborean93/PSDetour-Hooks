@@ -1,4 +1,4 @@
-#Requires -Module PSDetour
+#Requires -Modules @{ ModuleName = "PSDetour"; ModuleVersion = "0.5.1" }
 
 [CmdletBinding(DefaultParameterSetName = "ProcessId")]
 param (

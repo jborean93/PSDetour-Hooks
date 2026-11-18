@@ -156,18 +156,9 @@ Function Get-ProcThreadAttributeList {
                 ) {
                     $handle = [System.Runtime.InteropServices.Marshal]::ReadIntPtr($attr.Value)
 
-                    $methInfo = Get-PInvokeMethod $State Kernel32 GetProcessId
-
-                    # This will be 0 if the handle doesn't have the required rights, nothing
-                    # we can do about that.
-                    $procId = $methInfo.Invoke($handle)
-                    if ($procId -eq 0) {
-                        $procId = 'Failed to get proc id, probably due to limited access rights'
-                    }
-
                     $attrValue.Value = [Ordered]@{
                         Handle = Format-Pointer $handle HANDLE
-                        ProcessId = $procId
+                        ProcessId = Get-ProcessIdFromHandle $State $handle
                     }
                 }
                 elseif ($attrType -eq [Kernel32.ProcessThreadAttribute]::ProcThreadAttributeExtendedFlags) {
@@ -273,6 +264,94 @@ Function Get-ProcessEnvironment {
     $res
 }
 
+Function Get-ProcessIdFromHandle {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [object]
+        $State,
+
+        [IntPtr]
+        $Handle
+    )
+
+    $methInfo = Get-PInvokeMethod $State Kernel32 GetProcessId
+
+    # This will be 0 if the handle doesn't have PROCESS_QUERY_LIMITED_INFORMATION
+    # access or is not a process handle.
+    $procId = $methInfo.Invoke($Handle)
+    if ($procId -eq 0) {
+        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $procId = "Failed to get process id: $(Format-Enum $err) - $([System.ComponentModel.Win32Exception]::new($err).Message)"
+    }
+
+    $procId
+}
+
+Function Get-ObjectName {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [object]
+        $State,
+
+        [IntPtr]
+        $Handle
+    )
+
+    $methInfo = Get-PInvokeMethod $State Kernel32 NtQueryObject
+
+    $bufferLength = 512
+    $buffer = [IntPtr]::Zero
+    try {
+        while ($true) {
+            $buffer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($bufferLength)
+            $returnLength = 0
+            $status = $methInfo.Invoke(
+                $Handle,
+                [Kernel32.Methods]::ObjectNameInformation,
+                $buffer,
+                $bufferLength,
+                [ref]$returnLength)
+
+            if (
+                $returnLength -gt $bufferLength -and (
+                    $status -eq [Kernel32.Methods]::STATUS_INFO_LENGTH_MISMATCH -or
+                    $status -eq [Kernel32.Methods]::STATUS_BUFFER_OVERFLOW
+                )
+            ) {
+                [System.Runtime.InteropServices.Marshal]::FreeHGlobal($buffer)
+                $buffer = [IntPtr]::Zero
+                $bufferLength = $returnLength
+                continue
+            }
+            break
+        }
+
+        if ($status -ne 0) {
+            $winErr = (Get-PInvokeMethod $State Advapi32 LsaNtStatusToWinError).Invoke($status)
+            return "Failed to get object name: $(Format-Enum $status) - $([System.ComponentModel.Win32Exception]::new($winErr).Message)"
+        }
+
+        $nameInfo = [System.Runtime.InteropServices.Marshal]::PtrToStructure($buffer, [type][Kernel32.UNICODE_STRING])
+        if ($nameInfo.Length -and $nameInfo.Buffer -ne [IntPtr]::Zero) {
+            [System.Runtime.InteropServices.Marshal]::PtrToStringUni($nameInfo.Buffer, $nameInfo.Length / 2)
+        }
+        else {
+            # Unnamed object
+            $null
+        }
+    }
+    catch {
+        "Failed to get object name: $_"
+    }
+    finally {
+        if ($buffer -ne [IntPtr]::Zero) {
+            [System.Runtime.InteropServices.Marshal]::FreeHGlobal($buffer)
+        }
+    }
+}
+
 New-PSDetourHook -DllName Kernel32.dll -MethodName CreateProcessAsUserW {
     [OutputType([bool])]
     param(
@@ -334,12 +413,14 @@ New-PSDetourHook -DllName Kernel32.dll -MethodName CreateProcessAsUserW {
         $StartupInfo,
         $ProcessInformation
     )
+    $err = $this.LastError
 
     $commandLineStr = if ($CommandLine -ne [IntPtr]::Zero) {
         [System.Runtime.InteropServices.Marshal]::PtrToStringUni($CommandLine)
     }
 
     Write-FunctionResult -Result $res ([Ordered]@{
+            Error = $err
             CommandLine = $commandLineStr
             ProcessInformation = Get-ProcessInformation $ProcessInformation
         })
@@ -404,12 +485,14 @@ New-PSDetourHook -DllName api-ms-win-core-processthreads-l1-1-0 -MethodName Crea
         $StartupInfo,
         $ProcessInformation
     )
+    $err = $this.LastError
 
     $commandLineStr = if ($CommandLine -ne [IntPtr]::Zero) {
         [System.Runtime.InteropServices.Marshal]::PtrToStringUni($CommandLine)
     }
 
     Write-FunctionResult -Result $res ([Ordered]@{
+            Error = $err
             CommandLine = $commandLineStr
             ProcessInformation = Get-ProcessInformation $ProcessInformation
         })
@@ -479,12 +562,14 @@ New-PSDetourHook -DllName api-ms-win-security-cpwl-l1-1-0.dll -MethodName Create
         $StartupInfo,
         $ProcessInformation
     )
+    $err = $this.LastError
 
     $commandLineStr = if ($CommandLine -ne [IntPtr]::Zero) {
         [System.Runtime.InteropServices.Marshal]::PtrToStringUni($CommandLine)
     }
 
     Write-FunctionResult -Result $res ([Ordered]@{
+            Error = $err
             CommandLine = $commandLineStr
             ProcessInformation = Get-ProcessInformation $ProcessInformation
         })
@@ -545,12 +630,14 @@ New-PSDetourHook -DllName Advapi32.dll -MethodName CreateProcessWithTokenW {
         $StartupInfo,
         $ProcessInformation
     )
+    $err = $this.LastError
 
     $commandLineStr = if ($CommandLine -ne [IntPtr]::Zero) {
         [System.Runtime.InteropServices.Marshal]::PtrToStringUni($CommandLine)
     }
 
     Write-FunctionResult -Result $res ([Ordered]@{
+            Error = $err
             CommandLine = $commandLineStr
             ProcessInformation = Get-ProcessInformation $ProcessInformation
         })
@@ -583,7 +670,7 @@ New-PSDetourHook -DllName api-ms-win-core-processenvironment-l1-1-0.dll -MethodN
 
     $res = $this.Invoke($Name, $Buffer, $Size)
 
-    $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    $err = $this.LastError
     $envValue = if ($res -gt 0) {
         [System.Runtime.InteropServices.Marshal]::PtrToStringUni($Buffer, $res)
     }
@@ -716,7 +803,7 @@ New-PSDetourHook -DllName api-ms-win-core-console-l2-1-0.dll -MethodName ReadCon
         $bufferCoord,
         $ReadRegion)
 
-    $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    $err = $this.LastError
     Write-FunctionResult -Result $res -LastError $err
 
     $res
@@ -755,7 +842,7 @@ New-PSDetourHook -DllName api-ms-win-core-console-l1-1-0.dll -MethodName GetCons
         $ConsoleHandle,
         $Mode)
 
-    $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    $err = $this.LastError
 
     $modeInfo = [Ordered]@{}
     if ($res) {
@@ -792,7 +879,42 @@ New-PSDetourHook -DllName api-ms-win-core-console-l1-1-0.dll -MethodName SetCons
         $ConsoleHandle,
         $Mode)
 
-    $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    $err = $this.LastError
+    Write-FunctionResult -Result $res -LastError $err
+
+    $res
+}
+
+New-PSDetourHook -DllName api-ms-win-core-job-l2-1-0.dll -MethodName AssignProcessToJobObject -Action {
+    [OutputType([bool])]
+    param(
+        [IntPtr]$Job,
+        [IntPtr]$Process
+    )
+
+    <#
+    BOOL AssignProcessToJobObject(
+        [in] HANDLE hJob,
+        [in] HANDLE hProcess
+    );
+    #>
+
+    Write-FunctionCall -Arguments ([Ordered]@{
+        Job = [Ordered]@{
+            Raw = Format-Pointer $Job HANDLE
+            Name = Get-ObjectName $this $Job
+        }
+        Process = [Ordered]@{
+            Raw = Format-Pointer $Process HANDLE
+            ProcessId = Get-ProcessIdFromHandle $this $Process
+        }
+    })
+
+    $res = $this.Invoke(
+        $Job,
+        $Process)
+
+    $err = $this.LastError
     Write-FunctionResult -Result $res -LastError $err
 
     $res
